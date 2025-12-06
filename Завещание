@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+/**
+ * @title GrandmaWill
+ * @dev Контракт для завещания эфира внукам с правилами вступления в наследство:
+ *  - Бабушка кладёт эфир на адреса наследников.
+ *  - Бабушка может отзывать часть или всё.
+ *  - Назначается поверенный (нотариус) — он уведомляет о смерти; отмена в течение 30 дней.
+ *  - Если нет уведомления и наследников > 2, через 10 лет может начаться голосование (>=50% от всех наследников с ненулевыми долями).
+ *  - Если нет ни уведомления, ни успешного голосования, через 15 лет любой наследник может инициировать получение.
+ */
+contract GrandmaWill {
+    // --- Параметры времени ---
+    uint256 public constant VOTING_PERIOD = 10 * 365 days;       // 10 лет
+    uint256 public constant CLAIM_PERIOD = 15 * 365 days;        // 15 лет
+    uint256 public constant DEATH_WAITING_PERIOD = 30 days;      // 30 дней
+
+    // --- Владелец и поверенный ---
+    address public grandma;
+    address public notary;
+
+    // --- Временные метки ---
+    uint256 public contractCreationTime;
+    uint256 public deathNotificationTime; // 0 — если не уведомляли
+
+    // --- Наследники и суммы ---
+    mapping(address => uint256) public inheritance;
+    address[] private heirs;
+    mapping(address => uint256) private heirIndex; // индекс+1 в массиве (0 — отсутствует)
+    uint256 public totalHeirs; // количество наследников с >0 суммой
+
+    // --- Состояния голосования/запросов ---
+    mapping(address => bool) public hasVotedForClaim;
+    uint256 public votesForClaim;
+    mapping(address => bool) public hasClaimed;
+
+    // --- Reentrancy guard ---
+    uint256 private _locked = 1;
+    modifier nonReentrant() {
+        require(_locked == 1, "ReentrancyGuard: locked");
+        _locked = 2;
+        _;
+        _locked = 1;
+    }
+
+    // --- События ---
+    event InheritanceAdded(address indexed heir, uint256 amount);
+    event InheritanceWithdrawn(address indexed heir, uint256 amount);
+    event FullWithdrawal(uint256 amount);
+    event NotaryChanged(address indexed oldNotary, address indexed newNotary);
+    event DeathNotified(address indexed notary, uint256 timestamp);
+    event DeathNotificationCancelled(address indexed notary);
+    event VoteForClaim(address indexed heir);
+    event InheritanceClaimed(address indexed heir, uint256 amount);
+
+    // --- Модификаторы доступа ---
+    modifier onlyGrandma() {
+        require(msg.sender == grandma, "Only grandma");
+        _;
+    }
+    modifier onlyNotary() {
+        require(msg.sender == notary, "Only notary");
+        _;
+    }
+    modifier onlyHeir() {
+        require(inheritance[msg.sender] > 0, "Only a listed heir");
+        _;
+    }
+    modifier grandmaCanAct() {
+        // бабушка не может менять распределения после окончательного уведомления о смерти (после 30 дней
+        // или если наследство уже распределено)
+        require(!isDeathFinalized(), "Action not allowed after death finalized");
+        _;
+    }
+
+    constructor() {
+        grandma = msg.sender;
+        contractCreationTime = block.timestamp;
+        deathNotificationTime = 0;
+    }
+
+    // --- Вспомогательные функции ---
+    function isDeathNotified() public view returns (bool) {
+        return deathNotificationTime != 0;
+    }
+
+    function isDeathFinalized() public view returns (bool) {
+        // смерть считается «финализированной», если уведомление было и прошло ожидание в 30 дней
+        return (deathNotificationTime != 0) && (block.timestamp >= deathNotificationTime + DEATH_WAITING_PERIOD);
+    }
+
+    // --- 1) Положить эфир для наследника ---
+    function addInheritance(address heir) external payable onlyGrandma grandmaCanAct {
+        require(heir != address(0), "Invalid heir");
+        require(msg.value > 0, "No ETH sent");
+
+        if (inheritance[heir] == 0) {
+            heirs.push(heir);
+            heirIndex[heir] = heirs.length; // индекс+1
+            totalHeirs += 1;
+        }
+
+        inheritance[heir] += msg.value;
+        emit InheritanceAdded(heir, msg.value);
+    }
+
+    // --- 2) Отозвать эфир для конкретного наследника (частично) ---
+    function withdrawInheritance(address heir, uint256 amount) external onlyGrandma grandmaCanAct nonReentrant {
+        require(heir != address(0), "Invalid heir");
+        uint256 available = inheritance[heir];
+        require(available >= amount && amount > 0, "Insufficient inheritance");
+
+        // уменьшаем сумму до отправки (withdrawal pattern)
+        inheritance[heir] = available - amount;
+        if (inheritance[heir] == 0) {
+            _removeHeir(heir);
+        }
+
+        (bool sent, ) = grandma.call{value: amount}("");
+        require(sent, "Transfer failed");
+
+        emit InheritanceWithdrawn(heir, amount);
+    }
+
+    // --- 3) Отозвать весь эфир с контракта ---
+    function withdrawAll() external onlyGrandma grandmaCanAct nonReentrant {
+        uint256 totalAmount = address(this).balance;
+        require(totalAmount > 0, "No funds");
+
+        // Очистить состояния наследников
+        for (uint256 i = 0; i < heirs.length; i++) {
+            address h = heirs[i];
+            inheritance[h] = 0;
+            hasVotedForClaim[h] = false;
+            hasClaimed[h] = false;
+            heirIndex[h] = 0;
+        }
+        delete heirs;
+        totalHeirs = 0;
+        votesForClaim = 0;
+
+        (bool sent, ) = grandma.call{value: totalAmount}("");
+        require(sent, "Transfer failed");
+
+        emit FullWithdrawal(totalAmount);
+    }
+
+    // --- 4) Посмотреть завещанную сумму (функция уже есть: inheritance mapping и getAllHeirs ниже) ---
+    function getAllHeirs() external view returns (address[] memory) {
+        return heirs;
+    }
+
+    // --- 5) Назначить поверенного (нотариуса) ---
+    function setNotary(address newNotary) external onlyGrandma grandmaCanAct {
+        require(newNotary != address(0), "Invalid notary");
+        address old = notary;
+        notary = newNotary;
+        emit NotaryChanged(old, newNotary);
+    }
+
+    // 5) Уведомление о смерти (вызывает поверенный)
+    function notifyDeath() external onlyNotary {
+        require(deathNotificationTime == 0, "Already notified");
+        deathNotificationTime = block.timestamp;
+        emit DeathNotified(msg.sender, deathNotificationTime);
+    }
+
+    // 5) Отмена уведомления о смерти (только нотариус, в течение 30 дней)
+    function cancelDeathNotification() external onlyNotary {
+        require(deathNotificationTime != 0, "No notification to cancel");
+        require(block.timestamp <= deathNotificationTime + DEATH_WAITING_PERIOD, "Cancellation window expired");
+
+        deathNotificationTime = 0;
+        emit DeathNotificationCancelled(msg.sender);
+    }
+
+    // --- 6) / голосование за вступление в наследство (если прошло 10 лет и нет уведомления о смерти) ---
+    function canStartVoting() public view returns (bool) {
+        return (block.timestamp >= contractCreationTime + VOTING_PERIOD)
+            && (totalHeirs > 2)
+            && (deathNotificationTime == 0); // п.5 не выполнен
+    }
+
+    function voteForClaim() external onlyHeir {
+        require(canStartVoting(), "Voting not available");
+        require(!hasVotedForClaim[msg.sender], "Already voted");
+
+        hasVotedForClaim[msg.sender] = true;
+        votesForClaim += 1;
+        emit VoteForClaim(msg.sender);
+
+        // Если набрано >= 50% всех наследников с ненулевыми долями — распределяем
+        if (votesForClaim * 2 >= totalHeirs) {
+            _distributeInheritance();
+        }
+    }
+
+    // --- 7) П.7: после 15 лет любой наследник может инициировать (если ни п.5 ни п.6 не были выполнены) ---
+    function canClaim() public view returns (bool) {
+        // 5) Если уведомление о смерти и прошло 30 дней
+        if (deathNotificationTime != 0 && block.timestamp >= deathNotificationTime + DEATH_WAITING_PERIOD) {
+            return true;
+        }
+
+        // 6) Если голосование успешно (votes >= 50% и голосование доступно)
+        if (votesForClaim * 2 >= totalHeirs && totalHeirs > 0) {
+            return true;
+        }
+
+        // 7) Если прошло 15 лет с создания
+        if (block.timestamp >= contractCreationTime + CLAIM_PERIOD) {
+            return true;
+        }
+
+        return false;
+    }
+
+    // --- 8) Наследник запрашивает перечисление (работает только при canClaim == true) ---
+    function claimInheritance() external nonReentrant onlyHeir {
+        require(canClaim(), "Cannot claim yet");
+        require(!hasClaimed[msg.sender], "Already claimed");
+
+        uint256 amount = inheritance[msg.sender];
+        require(amount > 0, "Zero inheritance");
+
+        // помечаем до перевода
+        hasClaimed[msg.sender] = true;
+        inheritance[msg.sender] = 0;
+        _removeHeir(msg.sender);
+
+        (bool sent, ) = msg.sender.call{value: amount}("");
+        require(sent, "Transfer failed");
+
+        emit InheritanceClaimed(msg.sender, amount);
+    }
+
+    // --- Внутренняя распределяющая функция (вызывается при успешном голосовании) ---
+    function _distributeInheritance() internal nonReentrant {
+        // Помечаем всех как получивших и обнуляем суммы перед переводом
+        for (uint256 i = 0; i < heirs.length; i++) {
+            address h = heirs[i];
+            if (inheritance[h] > 0 && !hasClaimed[h]) {
+                uint256 amt = inheritance[h];
+                hasClaimed[h] = true;
+                inheritance[h] = 0;
+
+                (bool sent, ) = h.call{value: amt}("");
+                require(sent, "Transfer failed during distribution");
+                emit InheritanceClaimed(h, amt);
+            }
+        }
+
+        // Очистка массива наследников (все распределены)
+        delete heirs;
+        totalHeirs = 0;
+        votesForClaim = 0;
+    }
+
+    // --- Внутренняя удаляющая функция ---
+    function _removeHeir(address heir) internal {
+        uint256 idxPlusOne = heirIndex[heir];
+        if (idxPlusOne == 0) return;
+        uint256 idx = idxPlusOne - 1;
+        uint256 last = heirs.length - 1;
+        if (idx != last) {
+            address lastHeir = heirs[last];
+            heirs[idx] = lastHeir;
+            heirIndex[lastHeir] = idx + 1;
+        }
+        heirs.pop();
+        heirIndex[heir] = 0;
+        if (totalHeirs > 0) totalHeirs -= 1;
+    }
+
+    // --- Вспомогательные просмотровые функции ---
+    function getContractBalance() external view returns (uint256) {
+        return address(this).balance;
+    }
+
+    // fallback / receive
+    receive() external payable {}
+    fallback() external payable {}
+}
